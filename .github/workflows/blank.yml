@@ -1,0 +1,279 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-android-apk:
+    name: Build APK from Repo or ZIP
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Locate or extract project ZIP (find package.json)
+        id: locate
+        run: |
+          if [ -f "package.json" ]; then
+            echo "dir=." >> "$GITHUB_OUTPUT"
+            echo "Found package.json at repository root."
+            exit 0
+          fi
+
+          FOUND="$(find . -maxdepth 3 -name package.json -not -path '*/node_modules/*' -not -path '*/.git/*' | head -n 1)"
+          if [ -n "$FOUND" ]; then
+            DIR="$(dirname "$FOUND")"
+            echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+            echo "Found package.json in subfolder: $DIR"
+            exit 0
+          fi
+
+          ZIP_FILE="$(find . -maxdepth 2 -iname '*.zip' -not -path '*/.git/*' | head -n 1)"
+          if [ -n "$ZIP_FILE" ]; then
+            echo "Extracting ZIP file: $ZIP_FILE"
+            mkdir -p _extracted_app
+            unzip -q -o "$ZIP_FILE" -d _extracted_app
+            FOUND="$(find _extracted_app -maxdepth 4 -name package.json -not -path '*/node_modules/*' | head -n 1)"
+            if [ -n "$FOUND" ]; then
+              DIR="$(dirname "$FOUND")"
+              echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+              echo "Found package.json inside ZIP at: $DIR"
+              exit 0
+            fi
+          fi
+
+          echo "::error::Could not find package.json (nor a project .zip containing package.json). Please upload your project files or ZIP file to this GitHub repository."
+          ls -la
+          exit 1
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Auto-fix ZIP config & duplicate App.tsx blocks
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: |
+          if [ ! -f "capacitor.config.json" ]; then
+            cat > capacitor.config.json <<'EOF'
+          {
+            "appId": "com.payverify.admin",
+            "appName": "SUPER X Admin Panel",
+            "webDir": "dist",
+            "server": {
+              "androidScheme": "https",
+              "cleartext": false
+            },
+            "android": {
+              "backgroundColor": "#0B1528",
+              "allowMixedContent": false,
+              "webContentsDebuggingEnabled": false
+            },
+            "plugins": {
+              "SmsMonitor": {
+                "retentionPolicy": "HASH_AND_PARSED_ONLY"
+              }
+            }
+          }
+          EOF
+            rm -f capacitor.config.ts capacitor.config.js capacitor.config.mjs
+          fi
+          # Always remove legacy capacitor.config.ts so Capacitor CLI reads capacitor.config.json
+          # (prevents TypeScript 7 "reading 'CommonJS'" crash when old .ts file lingers in repo)
+          rm -f capacitor.config.ts capacitor.config.js capacitor.config.mjs
+
+          node <<'NODE_EOF'
+          const fs = require('fs');
+
+          // 1. Align package.json for Node 22 / Capacitor 7 / esbuild 0.28
+          const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+          pkg.dependencies = pkg.dependencies || {};
+          pkg.devDependencies = pkg.devDependencies || {};
+          if (String(pkg.dependencies['@capacitor/core'] || '').match(/^\^?9\./)) {
+            pkg.dependencies['@capacitor/core'] = '7.6.11';
+          }
+          if (String(pkg.dependencies['@capacitor/android'] || '').match(/^\^?9\./)) {
+            pkg.dependencies['@capacitor/android'] = '7.6.11';
+          }
+          if (String(pkg.dependencies['@capacitor/cli'] || '').match(/^\^?9\./)) {
+            pkg.dependencies['@capacitor/cli'] = '7.6.11';
+          }
+          if (String(pkg.devDependencies['esbuild'] || '').match(/^\^?0\.25\./)) {
+            pkg.devDependencies['esbuild'] = '^0.28.0';
+          }
+          fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n');
+
+          // 2. Remove accidental duplicated state/autoMatch blocks in src/App.tsx if present
+          if (fs.existsSync('src/App.tsx')) {
+            let text = fs.readFileSync('src/App.tsx', 'utf8').replace(/\r\n/g, '\n');
+            let changed = false;
+
+            const dedupeBlock = (startMarker, endMarker) => {
+              const firstStart = text.indexOf(startMarker);
+              if (firstStart === -1) return;
+              const secondStart = text.indexOf(startMarker, firstStart + startMarker.length);
+              if (secondStart === -1) return;
+              const secondEnd = text.indexOf(endMarker, secondStart);
+              if (secondEnd === -1) return;
+              const cutEnd = secondEnd + endMarker.length;
+              text = text.slice(0, secondStart) + text.slice(cutEnd);
+              changed = true;
+              console.log('Removed duplicate block starting with:', startMarker.trim());
+            };
+
+            dedupeBlock(
+              '  // Mobile permissions onboarding & live status',
+              '  const notifiedMatchesRef = useRef<Set<string>>(new Set());',
+            );
+            dedupeBlock(
+              '  const [permissionsOpen, setPermissionsOpen] = useState(false);',
+              '  const notifiedMatchesRef = useRef<Set<string>>(new Set());',
+            );
+            dedupeBlock(
+              '  // Build dual-source Firebase request & SIM SMS pools for live matching',
+              '      onScanInbox={() => void scanSimInbox()}\n    />\n  );',
+            );
+            dedupeBlock(
+              '  const firebaseMatchCandidates = useMemo<AutoMatchFirebaseCandidate[]>(() => {',
+              '      onScanInbox={() => void scanSimInbox()}\n    />\n  );',
+            );
+
+            if (changed) {
+              fs.writeFileSync('src/App.tsx', text);
+            }
+          }
+          NODE_EOF
+
+          if [ -f "android/app/build.gradle" ]; then
+            sed -i 's/VERSION_17/VERSION_21/g' android/app/build.gradle
+          fi
+
+          if [ -f "android/app/proguard-rules.pro" ]; then
+            for CLS in SmsMonitorPlugin PaymentSmsReceiver PaymentMonitorForegroundService PaymentMonitorRestartReceiver BootCompletedReceiver AdminNotificationHelper SyncQueueManager AutomationDatabase FirebaseRtdbClient OrderAlarmActivity NativeOrderAlarmPlayer; do
+              grep -q "$CLS" android/app/proguard-rules.pro || echo "-keep class com.payverify.admin.$CLS { *; }" >> android/app/proguard-rules.pro
+            done
+          fi
+
+      - name: Install dependencies
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci --legacy-peer-deps || npm install --legacy-peer-deps --no-audit --no-fund
+          else
+            npm install --legacy-peer-deps --no-audit --no-fund
+          fi
+
+      - name: Run TypeScript type check
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: npm run lint
+
+      - name: Run core payment engine unit tests
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: npm test
+
+      - name: Build production web application
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: npm run build
+
+      - name: Set up Java 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Configure Android SDK 35, Platform Tools & Build Tools
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: |
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [ ! -d "$SDK_DIR" ]; then
+            echo "::error::Android SDK directory not found at $SDK_DIR"
+            exit 1
+          fi
+
+          SDKMANAGER="$SDK_DIR/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER="$(find "$SDK_DIR/cmdline-tools" -name sdkmanager -type f 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
+          if [ -z "$SDKMANAGER" ] || [ ! -x "$SDKMANAGER" ]; then
+            echo "::error::sdkmanager binary not found under $SDK_DIR/cmdline-tools"
+            ls -la "$SDK_DIR" "$SDK_DIR/cmdline-tools" 2>/dev/null || true
+            exit 1
+          fi
+
+          echo "Using Android SDK: $SDK_DIR"
+          echo "Using sdkmanager: $SDKMANAGER"
+          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
+          echo "$SDK_DIR/platform-tools" >> "$GITHUB_PATH"
+
+          # Accept all Android SDK licenses cleanly (disable pipefail so `yes` exit 141 never fails the step)
+          mkdir -p "$SDK_DIR/licenses"
+          (set +o pipefail; yes | "$SDKMANAGER" --sdk_root="$SDK_DIR" --licenses > /dev/null 2>&1) || true
+
+          # Install SDK 35 / build-tools / platform-tools only if not already preinstalled
+          MISSING_PKGS=""
+          [ -d "$SDK_DIR/platform-tools" ] || MISSING_PKGS="$MISSING_PKGS platform-tools"
+          [ -d "$SDK_DIR/platforms/android-35" ] || MISSING_PKGS="$MISSING_PKGS platforms;android-35"
+          [ -d "$SDK_DIR/build-tools/35.0.0" ] || MISSING_PKGS="$MISSING_PKGS build-tools;35.0.0"
+
+          if [ -n "$MISSING_PKGS" ]; then
+            echo "Installing missing Android SDK packages:$MISSING_PKGS"
+            # shellcheck disable=SC2086
+            (set +o pipefail; yes | "$SDKMANAGER" --sdk_root="$SDK_DIR" $MISSING_PKGS > /dev/null)
+          else
+            echo "Android SDK 35, build-tools 35.0.0, and platform-tools are already installed."
+          fi
+
+          # Double-check licenses directory and write android/local.properties
+          ls -la "$SDK_DIR/licenses"
+          mkdir -p android
+          echo "sdk.dir=$SDK_DIR" > android/local.properties
+
+      - name: Set up Gradle 8.11.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      - name: Synchronize Capacitor Android assets
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: |
+          rm -f capacitor.config.ts capacitor.config.js capacitor.config.mjs
+          npx cap sync android
+
+      - name: Restore persistent APK signing keystore (enables in-place updates)
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: superx-admin-debug-keystore-v1
+
+      - name: Ensure stable keystore and bump versionCode
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: |
+          mkdir -p ~/.android
+          if [ ! -f ~/.android/debug.keystore ]; then
+            keytool -genkeypair -v \
+              -keystore ~/.android/debug.keystore \
+              -storepass android -alias androiddebugkey -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=SUPER X Admin Panel,O=SuperX,C=BD"
+          fi
+          NEW_CODE=$((100 + ${{ github.run_number }}))
+          NEW_NAME="1.2.${{ github.run_number }}"
+          sed -i "s/versionCode [0-9]\+/versionCode ${NEW_CODE}/g" android/app/build.gradle
+          sed -i "s/versionName \"[^\"]*\"/versionName \"${NEW_NAME}\"/g" android/app/build.gradle
+          echo "Configured APK versionCode=${NEW_CODE}, versionName=${NEW_NAME}"
+
+      - name: Build Debug APK
+        working-directory: ${{ steps.locate.outputs.dir }}/android
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Upload Debug APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: superx-admin-debug-apk
+          path: ${{ steps.locate.outputs.dir }}/android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 30
